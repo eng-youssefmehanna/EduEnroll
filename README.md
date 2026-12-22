@@ -1,187 +1,135 @@
-EduEnroll
+# EduEnroll
 
-A full-stack school course management platform built with Laravel 12, Blade, and MySQL.
+A course platform for a group of schools. Admins manage schools, classes, students and course content. Students browse the catalog, enroll with one click and work through each course in order.
 
-Admins set up a school hierarchy — schools, classes, students, and course content — then assign courses to classes. Students register into a class and automatically get access to every course assigned to it. Every architectural decision in this project was made deliberately and is documented below.
+Built with **Laravel 12, Blade, MySQL and Bootstrap 5.3**.
 
-What It Does
+<!-- Add your screenshots to docs/screenshots, then delete this line and the closing arrow below.
+![Course catalog](docs/screenshots/catalog.png)
+![Student dashboard](docs/screenshots/dashboard.png)
+![Admin panel](docs/screenshots/admin.png)
+-->
 
-Admin flow School → Class → Assign Courses to Class → Add Students → Manage Course Content
+## The interesting part: the last seat
 
-Student flow Register (select class) → Browse courses → Dashboard shows class courses → View content
+A course can have a limited number of seats. If one seat is left and two students click **Enroll** at the same moment, a simple "count, then insert" lets both of them in.
 
-Tech Stack
-Layer	Choice
-Backend	Laravel 12 + PHP
-Views	Blade templates
-Database	MySQL 8
-Auth	Laravel Breeze
-Styling	Bootstrap 5.3 + custom CSS (dark/orange design system)
-Dev environment	php artisan serve
-Database Schema
-has many
-has many students
-assigned viaCLASS_COURSE
-has many
-SCHOOLS
-uuid
-id
-PK
-varchar
-name
-UK
-globally unique
-text
-address
-varchar
-phone
-varchar — preserves +20 and leading zeros
-SCHOOL_CLASSES
-uuid
-id
-PK
-uuid
-school_id
-FK
-varchar
-name
-unique per school
-varchar
-grade_level
-USERS
-uuid
-id
-PK
-uuid
-class_id
-FK
-nullable — admin has no class
-varchar
-name
-varchar
-email
-UK
-varchar
-password
-bcrypt
-boolean
-is_admin
-COURSES
-uuid
-id
-PK
-varchar
-title
-not unique — same title allowed across groups
-text
-description
-varchar
-instructor_name
-int
-max_students
-nullable — null means unlimited
-COURSE_CONTENTS
-uuid
-id
-PK
-uuid
-course_id
-FK
-varchar
-title
-unique per course
-enum
-type
-video, pdf, text
-text
-content_url_or_text
-int
-order
-controls display sequence
-CLASS_COURSE
-uuid
-class_id
-FK
-uuid
-course_id
-FK
-Architecture
-Route → Middleware → Controller → Service → Model → DB
+EduEnroll does the count and the insert inside one database transaction, and locks what it counts:
 
-Three route tiers:
+```php
+DB::transaction(function () use ($student, $course) {
+    $current = Enrollment::where('course_id', $course->id)
+        ->lockForUpdate()
+        ->count();
 
-Public — course listing and course detail, no auth required
-Student — dashboard and content view; protected by auth middleware
-Admin — full CRUD on all entities; protected by auth + IsAdmin middleware
+    if ($course->max_students !== null && $current >= $course->max_students) {
+        throw new \Exception('This course is full.');
+    }
 
-Every admin entity follows the same layered pattern:
+    Enrollment::create([/* ... */]);
+});
+```
 
-Controller — receives the HTTP request, delegates immediately, returns a response. Never touches the database directly.
-Service — owns all business logic and database interaction.
-Form Request — validates input before it reaches the controller. One class per action.
-Model — Eloquent relationships and nothing else.
-Enrollment Model
+The second request waits for the first one to finish, then sees the updated count. A unique constraint on `(student_id, course_id)` covers the other case: the same student clicking twice.
 
-Students do not enroll in courses individually. A student belongs to a class, and a class is assigned a set of courses. Every student in that class automatically has access to every course assigned to it.
+The code is in [`EnrollmentService`](app/Services/EnrollmentService.php).
 
-This reflects how schools actually work — a curriculum is assigned to a class, not chosen by individual students. The pivot table is class_course, a belongsToMany between SchoolClass and Course. Course access is determined by checking whether the student's class has that course assigned.
+## Who can do what
 
-Key Decisions
+| | Visitor | Student | Admin |
+|---|:---:|:---:|:---:|
+| Browse courses | ✓ | ✓ | ✓ |
+| Enroll and open course content | | ✓ | ✓ |
+| Manage schools, classes, students, courses and content | | | ✓ |
+| See all enrollments | | | ✓ |
 
-UUID primary keys on all tables Auto-increment integer IDs expose the size of your dataset and make records trivially enumerable from the URL. UUIDs are random — /courses/550e8400-e29b-41d4-a716-446655440000 tells an attacker nothing.
+Course content can be a video link, a PDF link or text.
 
-Class-based course access The original design had students enrolling in courses individually. This was replaced because a class-based model matches the real-world mental model of a school — the admin assigns a curriculum to a class once, and every student in that class gets access automatically. The enrollments table was dropped and replaced with a class_course pivot.
+## How a request travels
 
-Composite unique constraints at the database level Unique constraints live in the database, not just in Laravel validation. Laravel validation can be bypassed — the database cannot. Class names are unique per school (school_id, name). Content titles are unique per course (course_id, title). Class-course assignments are unique per pair (class_id, course_id).
+```mermaid
+flowchart LR
+    R[Route] --> M[Middleware] --> F[Form Request] --> C[Controller] --> S[Service] --> E[Model] --> D[(MySQL)]
+```
 
-Explicit cascade and nullOnDelete on every foreign key Every relationship defines its deletion behavior at the database level. Delete a school — its classes cascade. The students in those classes are not deleted; their class_id is set to null. Delete a course — its contents cascade and the class-course pivot rows cascade. Nothing relies on application logic to clean up after a delete.
+On the admin side, controllers stay thin: they take a validated request, call a service and return a response. Admin routes sit behind the `auth` and `isAdmin` middleware as a group, so no controller has to repeat the check.
 
-Service layer A controller that touches the database directly cannot be tested without hitting the database, and its logic cannot be reused. The service layer owns all business logic. Controllers are thin request handlers.
+## Data model
 
-Form Request classes Inline $request->validate() in controllers mixes validation with request handling. Each action has its own Form Request class — StoreSchoolRequest, UpdateCourseRequest, and so on. Validation is separated, reusable, and testable.
+```mermaid
+erDiagram
+    SCHOOLS ||--o{ SCHOOL_CLASSES : has
+    SCHOOL_CLASSES |o--o{ USERS : groups
+    USERS ||--o{ ENROLLMENTS : makes
+    COURSES ||--o{ ENROLLMENTS : receives
+    COURSES ||--o{ COURSE_CONTENTS : contains
 
-users table as the student entity Laravel Breeze scaffolds authentication against a users table. Maintaining a separate students table alongside it means duplicating auth logic or building a bridge between them. The is_admin flag on users is enough to distinguish the seeded admin from students. The class_id is nullable to accommodate the admin who belongs to no class.
+    SCHOOLS {
+        uuid id PK
+        string name UK
+        text address
+        string phone
+    }
+    SCHOOL_CLASSES {
+        uuid id PK
+        uuid school_id FK
+        string name
+        string grade_level
+    }
+    USERS {
+        uuid id PK
+        uuid class_id FK
+        string name
+        string email UK
+        string password
+        boolean is_admin
+    }
+    COURSES {
+        uuid id PK
+        string title
+        text description
+        string instructor_name
+        int max_students
+    }
+    COURSE_CONTENTS {
+        uuid id PK
+        uuid course_id FK
+        string title
+        enum type
+        text content_url_or_text
+        int order
+    }
+    ENROLLMENTS {
+        uuid id PK
+        uuid student_id FK
+        uuid course_id FK
+        timestamp enrolled_at
+    }
+```
 
-Dedicated database user The application connects to MySQL with a dedicated user scoped to the edu_enroll database — not root. Root with no password is the XAMPP default and fine for a terminal session, but an application should never connect as root.
+## Why I built it this way
 
-No indexes on foreign key columns The admin navigates hierarchically — always scoped to one school at a time, never querying all students system-wide. The largest realistic single query is one school's students, which MySQL handles with a full table scan in negligible time at this scale. Indexes on FK columns are the correct addition if cross-school reporting or system-wide filtering is added.
+- **UUIDs instead of 1, 2, 3.** Sequential IDs in a URL reveal how many records exist and make them easy to guess.
+- **Rules live in the database too.** Class names are unique per school, content titles are unique per course, and a student can't enroll twice, even if a bug gets past the application code.
+- **Every foreign key says what happens on delete.** Deleting a school removes its classes but keeps the students, who simply have no class. Deleting a course removes its content and enrollments.
+- **One `users` table.** Students and the admin log in the same way, so an `is_admin` flag is simpler than keeping a second table in sync.
 
-CSS in public/css/app.css Styles live in one file, not scattered across Blade templates as inline styles. One place to change a color, one place to update spacing. The design system — edu-card, edu-table, btn-accent, hero banners, icon boxes — is defined once and used everywhere.
+## Run it locally
 
-Known Limitations
+You need PHP 8.4.1+, Composer, Node.js and MySQL 8.
 
-These are deliberate scope decisions matching the project brief, not oversights.
-
-Open registration Any person can register and select any class with no verification. A production system would require admin-created accounts or invite tokens tied to a specific class.
-
-No grade-level enforcement The course catalog is open — any class can be assigned any course regardless of grade level. A production system would restrict course assignment to matching grade levels.
-
-max_students not enforced The column exists and displays in the UI but is not enforced in the class-based model — access is determined by class assignment, not a seat count. In a production system this would either be removed or repurposed as a cap on how many classes can be assigned a course simultaneously.
-
-Single-tenant Each deployment serves one organisation (a school group managing 2–5 schools). The mental model is: one school group runs one instance, manages multiple schools, each with classes and students. A multi-tenant architecture with row-level scoping or database-per-tenant isolation is the natural next step for a SaaS version.
-
-How to Run Locally
-
-Requirements
-
-PHP 8.2+
-Composer
-MySQL (XAMPP or standalone)
-Node.js
-
-Setup
-
-bash
-git clone https://github.com/yourusername/EduEnroll.git
+```bash
+git clone https://github.com/eng-youssefmehanna/EduEnroll.git
 cd EduEnroll
 composer install
 npm install && npm run build
 cp .env.example .env
 php artisan key:generate
+```
 
-Configure .env:
+Create an empty MySQL database called `edu_enroll`, then set these values in `.env`:
 
-env
+```env
 DB_CONNECTION=mysql
 DB_HOST=127.0.0.1
 DB_PORT=3306
@@ -189,45 +137,25 @@ DB_DATABASE=edu_enroll
 DB_USERNAME=your_db_user
 DB_PASSWORD=your_db_password
 
-Also set the admin seed credentials in .env:
-
-env
 ADMIN_NAME="Admin"
-ADMIN_EMAIL="admin@eduentroll.com"
-ADMIN_PASSWORD="your_admin_password"
+ADMIN_EMAIL="admin@example.com"
+ADMIN_PASSWORD="choose-a-strong-password"
+```
 
-Run migrations and seed:
-
-bash
+```bash
 php artisan migrate --seed
 php artisan serve
+```
 
-Open http://localhost:8000
+Open http://localhost:8000. Log in with the admin details from `.env`, or register as a student.
 
-Admin login Use the credentials you set in .env above.
+## What I'd improve next
 
-Student login Register via /register and select your class from the dropdown.
+- **Lock the course row instead of the enrollment rows.** On a course with no enrollments yet, two simultaneous requests can deadlock. The limit still holds, but one student gets an error. The course row always exists, so it is the better thing to lock.
+- **Test the enrollment flow**, starting with the "course is full" case.
+- **Friendlier validation** when an admin reuses a class name or content title. The database already rejects it, but the form should explain why.
+- **Controlled registration.** Anyone can sign up today, and an admin assigns the class afterwards. A real school would use invite codes.
 
-Project Structure
-app/
-├── Http/
-│   ├── Controllers/
-│   │   ├── Admin/          # SchoolController, ClassController,
-│   │   │                   # StudentController, CourseController,
-│   │   │                   # CourseContentController
-│   │   └── Student/        # CourseController
-│   ├── Middleware/
-│   │   └── IsAdmin.php
-│   └── Requests/           # Form Request classes per action
-├── Models/                 # User, School, SchoolClass, Course,
-│                           # CourseContent
-└── Services/               # Business logic layer per entity
+---
 
-resources/views/
-├── layouts/
-│   └── app.blade.php       # Shared shell — navbar, flash, @yield
-├── admin/                  # All admin views
-└── student/                # All student views
-
-public/css/    
-└── app.css                 # Full design system
+Built by [Youssef Mehanna](https://github.com/eng-youssefmehanna)
